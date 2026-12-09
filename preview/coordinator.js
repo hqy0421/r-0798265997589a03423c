@@ -7,6 +7,7 @@ export class PreviewCoordinator {
     this.meter = meter;
     this.chunk = options.chunk ?? 2;
     this.states = new Map();
+    this.suspended = new Set();
     this.listeners = new Set();
     this.unsubscribe = desk.subscribe(event => {
       if (event.type === "edit") this.schedule(event.next, this.pickLane(event.id, event.change));
@@ -33,6 +34,59 @@ export class PreviewCoordinator {
     return this.states.get(id) ?? null;
   }
 
+  isSuspended(id = this.desk.selected) {
+    return this.suspended.has(id);
+  }
+
+  // Freeze one story only. Its queued layout/commit tickets stay in the driver
+  // with their in-flight plan and progress intact; every other owner keeps
+  // scheduling. The driver gate also makes an only-suspended queue go idle.
+  suspend(id = this.desk.selected) {
+    if (this.suspended.has(id)) return false;
+    this.suspended.add(id);
+    this.driver.setOwnerBlocked(id, true);
+    const state = this.states.get(id);
+    if (state) {
+      state.suspended = true;
+      state.paused = true;
+      this.emit("suspend", state);
+    }
+    return true;
+  }
+
+  resume(id = this.desk.selected) {
+    if (!this.suspended.delete(id)) return false;
+    this.driver.setOwnerBlocked(id, false);
+    const state = this.states.get(id);
+    if (state) {
+      state.suspended = false;
+      state.paused = false;
+      this.emit("resume", state);
+    }
+    return true;
+  }
+
+  setSuspended(id, suspended) {
+    return suspended ? this.suspend(id) : this.resume(id);
+  }
+
+  // Aliases for callers that use the story-level pause vocabulary.
+  pauseStory(id = this.desk.selected) {
+    return this.suspend(id);
+  }
+
+  resumeStory(id = this.desk.selected) {
+    return this.resume(id);
+  }
+
+  setStoryPaused(id, paused) {
+    return this.setSuspended(id, paused);
+  }
+
+  isStoryPaused(id = this.desk.selected) {
+    return this.isSuspended(id);
+  }
+
   emit(type, state, extra = {}) {
     const event = { type, id: state.id, revision: state.target, ...extra };
     for (const listener of [...this.listeners]) listener(event, state);
@@ -46,12 +100,15 @@ export class PreviewCoordinator {
     const old = this.get(story.id);
     this.driver.cancelOwner(story.id);
     const plan = new LayoutPlan(story, this.meter, this.chunk);
+    const held = this.suspended.has(story.id);
     const state = {
       id: story.id,
       target: story.revision,
       edition: old?.edition ?? null,
       phase: "queued",
       error: null,
+      suspended: held,
+      paused: held,
       progress: plan.progress
     };
     this.states.set(story.id, state);
@@ -112,6 +169,7 @@ export class PreviewCoordinator {
     this.unsubscribe();
     for (const id of this.states.keys()) this.driver.cancelOwner(id);
     this.states.clear();
+    this.suspended.clear();
     this.listeners.clear();
   }
 }

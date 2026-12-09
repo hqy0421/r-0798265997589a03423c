@@ -12,7 +12,14 @@ const controller = new StudioController(window, issue);
 const status = document.getElementById("studio-status");
 const title = document.getElementById("focused-story");
 const issuePanel = new IssuePanel(
-  document.getElementById("issue-panel"), controller.desk, controller.preview, controller.shelf
+  document.getElementById("issue-panel"), controller.desk, controller.preview, controller.shelf,
+  (id, suspended) => {
+    const story = controller.desk.get(id);
+    status.textContent = suspended
+      ? "Suspended “" + story.title + "” — its laid-out paragraphs are held; the other stories keep producing proofs."
+      : "Resumed “" + story.title + "” — laying out the latest revision.";
+    status.dataset.type = "notice";
+  }
 );
 const notify = (message, type = "notice") => {
   status.textContent = message;

@@ -26,6 +26,7 @@ export class FrameDriver {
     this.pending = null;
     this.paused = false;
     this.disposed = false;
+    this.blockedOwners = new Set();
     this.listeners = new Set();
     this.stopWatching = clock.subscribe(() => this.onVisibility());
   }
@@ -50,6 +51,59 @@ export class FrameDriver {
     return this.queue.cancelOwner(owner);
   }
 
+  // Per-owner gate: tickets of a blocked owner stay in the queue (progress and
+  // uncommitted work are preserved) but are never selected. The gate is a
+  // scheduling freeze, not a cancellation, so resuming continues the same work.
+  blockOwner(owner) {
+    if (this.blockedOwners.has(owner)) return false;
+    this.blockedOwners.add(owner);
+    this.cadence.reset();
+    // A frame already in flight would otherwise run once with the gated queue;
+    // drop it and re-evaluate so a gated-only issue goes idle immediately.
+    this.cancelFrame();
+    this.wake();
+    return true;
+  }
+
+  unblockOwner(owner) {
+    if (!this.blockedOwners.delete(owner)) return false;
+    this.cadence.reset();
+    this.wake();
+    return true;
+  }
+
+  setOwnerBlocked(owner, blocked) {
+    return blocked ? this.blockOwner(owner) : this.unblockOwner(owner);
+  }
+
+  isOwnerBlocked(owner) {
+    return this.blockedOwners.has(owner);
+  }
+
+  // Vocabulary aliases for owner-level pause.
+  pauseOwner(owner) {
+    return this.blockOwner(owner);
+  }
+
+  resumeOwner(owner) {
+    return this.unblockOwner(owner);
+  }
+
+  setOwnerPaused(owner, paused) {
+    return this.setOwnerBlocked(owner, paused);
+  }
+
+  isOwnerPaused(owner) {
+    return this.isOwnerBlocked(owner);
+  }
+
+  hasWakeableWork() {
+    for (const ticket of this.queue.tickets.values()) {
+      if (!this.blockedOwners.has(ticket.owner)) return true;
+    }
+    return false;
+  }
+
   pause(paused) {
     if (this.paused === paused) return;
     this.paused = paused;
@@ -68,6 +122,9 @@ export class FrameDriver {
   wake() {
     if (this.pending !== null || this.paused || this.disposed || this.clock.hidden()) return;
     if (!this.queue.size) return;
+    // Every remaining ticket belongs to a suspended owner: no frame can produce
+    // progress, so stay idle instead of requesting empty frames forever.
+    if (!this.hasWakeableWork()) return;
     this.pending = this.clock.request(stamp => this.tick(stamp));
   }
 
@@ -88,9 +145,10 @@ export class FrameDriver {
     let stop = "empty";
     try {
       while (this.queue.size && slices.length < maxSteps) {
-        const ticket = this.queue.next(frame, () => true);
+        const ticket = this.queue.next(frame, candidate => !this.blockedOwners.has(candidate.owner));
         if (!ticket) {
-          stop = "next-frame";
+          // An eligible ticket exists but the owner gate filtered it out.
+          stop = this.queue.next(frame, () => true) ? "suspended" : "next-frame";
           break;
         }
         const at = this.clock.now();
@@ -145,6 +203,9 @@ export class FrameDriver {
         stop,
         pending: this.queue.size
       });
+      // A mid-step submit may have armed a follow-up frame; if nothing runnable
+      // remains (e.g. only suspended owners), cancel it so the driver goes idle.
+      if (this.pending !== null && !this.hasWakeableWork()) this.cancelFrame();
       this.wake();
     }
   }

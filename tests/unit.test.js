@@ -303,3 +303,164 @@ test("Replay stops using its run identity and does not apply remaining commands"
   assert.equal(desk.get().revision, 2);
   assert.equal(reports.at(-1).state, "stop");
 });
+
+test("Owner gate freezes one story's tickets, runs other owners, and goes idle", () => {
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
+  const records = [];
+  driver.listen(event => records.push(event));
+  const ran = [];
+  driver.submit({ owner: "a", lane: "input", kind: "layout", step() { ran.push("a"); return true; } });
+  assert.equal(clock.callbacks.size, 1);
+  // Suspending owner a cancels the frame already in flight; gated-only queue idles.
+  assert.equal(driver.blockOwner("a"), true);
+  assert.equal(driver.blockOwner("a"), false);
+  assert.equal(clock.callbacks.size, 0);
+  clock.drain();
+  assert.deepEqual(ran, []);
+  assert.equal(driver.queue.size, 1, "The suspended ticket is retained");
+  // Work for another owner is scheduled and runs while a stays gated.
+  driver.submit({ owner: "b", lane: "background", kind: "layout", step() { ran.push("b"); return true; } });
+  clock.drain();
+  assert.deepEqual(ran, ["b"]);
+  assert.equal(driver.queue.size, 1);
+  const suspendedFrame = records.find(event => event.type === "frame" && event.stop === "suspended");
+  assert.ok(suspendedFrame, "A mixed frame reports the gated stop reason");
+  // Resuming releases the retained ticket without re-creating work.
+  assert.equal(driver.unblockOwner("a"), true);
+  clock.drain();
+  assert.deepEqual(ran, ["b", "a"]);
+  assert.equal(driver.queue.size, 0);
+  driver.dispose();
+});
+
+test("Per-story suspension holds partial layout and the uncommitted commit while others sign", () => {
+  const desk = new EditDesk([story("a"), story("b")]);
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
+  const preview = new PreviewCoordinator(desk, driver, meter(), { chunk: 1 });
+  const shelf = new ProofShelf();
+  const events = [];
+  preview.listen(event => events.push(event.type + ":" + event.id));
+  preview.start();
+  for (let tick = 0; tick < 3; tick++) clock.tick();
+  assert.equal(preview.get("a").phase, "layout");
+  assert.equal(preview.get("a").progress.blocks, 3);
+  assert.equal(preview.suspend("a"), true);
+  assert.equal(preview.suspend("a"), false);
+  assert.equal(preview.isSuspended("a"), true);
+  assert.equal(clock.callbacks.size, 1, "Other stories keep the scheduler alive");
+  assert.ok(events.includes("suspend:a"));
+  // Drain everything except the gated story.
+  clock.drain();
+  const held = preview.get("a");
+  assert.equal(held.phase, "layout", "Retained partial plan is not advanced");
+  assert.equal(held.progress.blocks, 3, "Already laid-out paragraphs are preserved");
+  assert.equal(held.edition, null, "Nothing for the suspended story is committed");
+  assert.ok(driver.queue.snapshot().some(item => item.owner === "a" && item.kind === "layout"));
+  const other = preview.get("b");
+  assert.equal(other.phase, "complete");
+  assert.equal(other.edition.revision, 1);
+  const signed = shelf.sign(desk.get("b"), other, 0);
+  assert.equal(signed.ok, true, "Other stories can still be signed");
+  assert.equal(clock.callbacks.size, 0, "No empty-frame loop while only gated work remains");
+  // Resume continues the retained plan to completion.
+  assert.equal(preview.resume("a"), true);
+  assert.ok(events.includes("resume:a"));
+  clock.drain();
+  const finished = preview.get("a");
+  assert.equal(finished.phase, "complete");
+  assert.equal(finished.progress.blocks, finished.progress.total);
+  assert.equal(finished.edition.revision, 1);
+  preview.close();
+  driver.dispose();
+});
+
+test("Fully laid-out but uncommitted work stays uncommitted through suspension", () => {
+  const desk = new EditDesk([story("a")]);
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock, { cap: 1, reserve: 3 });
+  const preview = new PreviewCoordinator(desk, driver, meter(), { chunk: 64 });
+  preview.start();
+  clock.tick();
+  const ready = preview.get("a");
+  assert.equal(ready.phase, "ready");
+  assert.equal(ready.progress.blocks, ready.progress.total);
+  assert.equal(ready.edition, null, "Layout finished but the commit frame was budget-parked");
+  assert.ok(driver.queue.snapshot().some(item => item.kind === "commit"));
+  // Suspend with the commit ticket still queued: the in-flight frame is cancelled.
+  preview.suspend("a");
+  assert.equal(clock.callbacks.size, 0);
+  clock.drain();
+  const held = preview.get("a");
+  assert.equal(held.phase, "ready");
+  assert.equal(held.edition, null, "The finished plan must not land as an edition");
+  assert.ok(driver.queue.snapshot().some(item => item.kind === "commit"));
+  // Resume commits the same retained plan.
+  preview.resume("a");
+  clock.drain();
+  const committed = preview.get("a");
+  assert.equal(committed.phase, "complete");
+  assert.equal(committed.edition.revision, 1);
+  assert.ok(committed.edition.pages.length > 2);
+  preview.close();
+  driver.dispose();
+});
+
+test("Editing while suspended discards the stale plan and lays the latest revision on resume", () => {
+  const desk = new EditDesk([story("a")]);
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
+  const preview = new PreviewCoordinator(desk, driver, meter(), { chunk: 1 });
+  preview.start();
+  for (let tick = 0; tick < 3; tick++) clock.tick();
+  assert.equal(preview.get("a").progress.blocks, 3);
+  preview.suspend("a");
+  // The editor changes the manuscript while the story is frozen.
+  desk.apply({ kind: "paragraph", blockId: "h", value: { text: "Headline from the suspended revision" } });
+  assert.equal(desk.get().revision, 2);
+  const state = preview.get("a");
+  assert.equal(state.target, 2);
+  assert.equal(state.suspended, true);
+  assert.equal(state.phase, "queued");
+  assert.equal(state.progress.blocks, 0, "The stale partial progress is not carried into the new plan");
+  assert.equal(state.edition, null);
+  const queued = driver.queue.snapshot();
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].kind, "layout");
+  assert.equal(queued[0].revision, 2);
+  assert.equal(clock.callbacks.size, 0);
+  clock.drain();
+  assert.equal(preview.get("a").progress.blocks, 0, "Gated new revision does not run while suspended");
+  // Resume lays only the newest revision.
+  preview.resume("a");
+  clock.drain();
+  const done = preview.get("a");
+  assert.equal(done.phase, "complete");
+  assert.equal(done.edition.revision, 2);
+  assert.equal(done.edition.pages[0].lines[0].text, "Headline from the suspended revision");
+  const ids = new Set(done.edition.pages.flatMap(page => page.blocks));
+  assert.equal(ids.size, desk.get().blocks.length);
+  assert.equal(done.edition.pages.some(page => page.lines.some(line => line.text === "The news")), false);
+  preview.close();
+  driver.dispose();
+});
+
+test("Per-story gate composes with the global pause and never spins on gated work", () => {
+  const clock = new ManualClock();
+  const driver = new FrameDriver(clock);
+  let runs = 0;
+  driver.submit({ owner: "a", lane: "proof", kind: "layout", step: () => ++runs });
+  driver.pause(true);
+  assert.equal(clock.callbacks.size, 0);
+  driver.blockOwner("a");
+  driver.pause(false);
+  assert.equal(clock.callbacks.size, 0, "Gated-only queue stays idle after global resume");
+  clock.drain();
+  assert.equal(runs, 0);
+  driver.unblockOwner("a");
+  clock.drain();
+  assert.equal(runs, 1);
+  driver.dispose();
+});
+

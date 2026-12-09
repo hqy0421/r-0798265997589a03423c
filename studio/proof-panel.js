@@ -67,6 +67,18 @@ export class ProofPanel {
     });
     this.remove = button(doc, "Remove signed proof", () => this.discard());
     this.retry = button(doc, "Retry layout", () => this.coordinator.retry(this.desk.selected));
+    this.suspend = button(doc, "Suspend layout", () => this.toggleSuspend(), {
+      className: "story-suspend proof-suspend",
+      attributes: {
+        id: "suspend-proof",
+        "aria-pressed": "false",
+        title: "Freeze the focused story's layout; other stories keep producing proofs"
+      }
+    });
+    this.actions = element(doc, "div", { className: "button-row proof-actions" }, [
+      this.retry,
+      this.suspend
+    ]);
     this.progress = element(doc, "progress", { attributes: { max: 1, value: 0, "aria-label": "Layout progress" } });
     this.status = element(doc, "p", {
       className: "muted small",
@@ -88,13 +100,25 @@ export class ProofPanel {
       element(doc, "div", { className: "button-row proof-source" }, [field(doc, "Edition", this.mode), this.remove]),
       this.status,
       this.progress,
-      this.retry,
+      this.actions,
       this.stage,
       element(doc, "div", { className: "page-controls" }, [this.previous, this.pageLabel, this.next]),
       element(doc, "div", { className: "field-grid" }, [
         field(doc, "Search proof", this.term),
         field(doc, "Matching lines", this.hits)
       ])
+    );
+  }
+
+  toggleSuspend() {
+    const story = this.desk.get();
+    const suspended = !this.coordinator.isSuspended(story.id);
+    this.coordinator.setSuspended(story.id, suspended);
+    this.notify(
+      suspended
+        ? "Suspended “" + story.title + "”: laid-out paragraphs and the finished-but-uncommitted proof are held; other stories continue."
+        : "Resumed “" + story.title + "”: laying out the latest revision.",
+      "notice"
     );
   }
 
@@ -139,6 +163,10 @@ export class ProofPanel {
   renderState() {
     const story = this.desk.get();
     const state = this.coordinator.get(story.id);
+    const suspended = this.coordinator.isSuspended(story.id);
+    this.suspend.textContent = suspended ? "Resume layout" : "Suspend layout";
+    this.suspend.setAttribute("aria-pressed", String(suspended));
+    this.suspend.classList.toggle("is-held", suspended);
     const decision = this.shelf.eligibility(story, state);
     this.claim.disabled = !decision.ok || this.openKey !== null;
     this.claim.title = decision.ok ? "" : decision.reason;
@@ -158,8 +186,16 @@ export class ProofPanel {
     const previous = state.edition && state.edition.revision !== state.target
       ? " · showing revision " + state.edition.revision
       : "";
-    this.status.textContent = state.error ?? ("Revision " + state.target + " · " +
-      state.phase + " · " + state.progress.blocks + "/" + state.progress.total + " paragraphs" + previous);
+    if (state.error) {
+      this.status.textContent = state.error;
+      return;
+    }
+    const held = suspended ? "Suspended · " : "";
+    const phaseLabel = suspended && state.phase === "ready"
+      ? "laid out, commit held"
+      : state.phase;
+    this.status.textContent = held + "Revision " + state.target + " · " +
+      phaseLabel + " · " + state.progress.blocks + "/" + state.progress.total + " paragraphs" + previous;
   }
 
   renderPage(event) {

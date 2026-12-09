@@ -108,6 +108,22 @@ export class StudioController {
     this.mark(paused ? "pause" : "resume", this.clock.now());
   }
 
+  isStorySuspended(id = this.desk.selected) {
+    return this.preview.isSuspended(id);
+  }
+
+  suspendStory(id = this.desk.selected) {
+    return this.preview.suspend(id);
+  }
+
+  resumeStory(id = this.desk.selected) {
+    return this.preview.resume(id);
+  }
+
+  setStorySuspended(id, suspended) {
+    return this.preview.setSuspended(id, suspended);
+  }
+
   configure(config) {
     this.driver.budget.configure(config);
     this.mark("budget", this.clock.now(), config);
